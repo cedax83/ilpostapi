@@ -131,11 +131,20 @@ async def save_episodes(
         podcast: Istanza del podcast
         episodes_data: Lista dei dati degli episodi dall'API
     """
+    # Una query per blocco invece di una per episodio (migliaia per i
+    # podcast quotidiani). Blocchi da 500 per restare sotto il limite di
+    # parametri di SQLite.
+    ids = [str(ep["id"]) for ep in episodes_data]
+    existing: Dict[str, Episode] = {}
+    for start in range(0, len(ids), 500):
+        chunk = ids[start:start + 500]
+        result = await db.execute(select(Episode).where(Episode.ilpost_id.in_(chunk)))
+        for ep in result.scalars():
+            existing[ep.ilpost_id] = ep
+
     for episode_data in episodes_data:
         ilpost_id = str(episode_data["id"])
-        stmt = select(Episode).where(Episode.ilpost_id == ilpost_id)
-        result = await db.execute(stmt)
-        episode = result.scalar_one_or_none()
+        episode = existing.get(ilpost_id)
 
         # Convertiamo la data di pubblicazione
         try:
@@ -172,6 +181,7 @@ async def save_episodes(
         if not episode:
             episode = Episode(ilpost_id=ilpost_id, podcast=podcast, **common_fields)
             db.add(episode)
+            existing[ilpost_id] = episode  # stesso ID ripetuto nella risposta
         else:
             for key, value in common_fields.items():
                 setattr(episode, key, value)

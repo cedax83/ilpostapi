@@ -238,6 +238,11 @@ class TestBatchDescriptionUpdate:
             await db.execute(update(Episode).values(description_verified=False))
             await db.commit()
 
+        # Il DB è stato modificato senza passare dall'app: svuota la cache dei
+        # feed come fanno gli endpoint che cambiano gli episodi.
+        from routes.api import invalidate_rss_cache
+        invalidate_rss_cache()
+
         # Richiesta con episodi non verificati → deve chiamare batch
         with patch("routes.api.fetch_episodes_batch", return_value=MOCK_BATCH_EPISODES) as mock_batch:
             resp = await client.get(f"/podcast/{PODCAST_ID}/rss/{token}")

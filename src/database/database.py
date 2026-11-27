@@ -5,7 +5,7 @@ from pathlib import Path
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import NullPool
-from sqlalchemy import inspect
+from sqlalchemy import inspect, text
 
 from utils.logging import get_logger
 from .models import Base, Podcast, Episode
@@ -61,38 +61,90 @@ AsyncSessionLocal = sessionmaker(
 )
 
 
-def _check_schema_current(sync_conn):
-    """Verifica che lo schema del DB abbia tutte le colonne necessarie."""
+def _fill_new_column(sync_conn, table, column):
+    """Riempie con il valore predefinito una colonna appena aggiunta."""
+    default = column.default
+    if default is None:
+        return
+    quoted_table = sync_conn.dialect.identifier_preparer.quote(table.name)
+    quoted_col = sync_conn.dialect.identifier_preparer.quote(column.name)
+    if default.is_callable:
+        # Un valore per riga (es. rss_token casuale e univoco)
+        pk = list(table.primary_key.columns)[0]
+        quoted_pk = sync_conn.dialect.identifier_preparer.quote(pk.name)
+        rows = sync_conn.execute(
+            text(f"SELECT {quoted_pk} FROM {quoted_table} WHERE {quoted_col} IS NULL")
+        ).fetchall()
+        for (row_id,) in rows:
+            sync_conn.execute(
+                text(f"UPDATE {quoted_table} SET {quoted_col} = :v WHERE {quoted_pk} = :id"),
+                {"v": default.arg(None), "id": row_id},
+            )
+    elif default.is_scalar:
+        sync_conn.execute(
+            text(f"UPDATE {quoted_table} SET {quoted_col} = :v WHERE {quoted_col} IS NULL"),
+            {"v": default.arg},
+        )
+
+
+def _upgrade_schema(sync_conn):
+    """Porta lo schema del DB al modello senza perdere dati.
+
+    - crea le tabelle mancanti (con i loro indici);
+    - aggiunge le colonne mancanti con ALTER TABLE ADD COLUMN e le riempie
+      con il valore predefinito del modello;
+    - crea gli indici mancanti delle tabelle esistenti.
+
+    Non cancella mai tabelle, colonne o righe. Le colonne in più nel DB
+    (rimosse dal modello) restano e vengono ignorate.
+    """
     inspector = inspect(sync_conn)
-    if not sync_conn.dialect.has_table(sync_conn, "podcasts"):
-        return False
-    if not sync_conn.dialect.has_table(sync_conn, "users"):
-        return False
-    columns = {c["name"] for c in inspector.get_columns("episodes")}
-    required = {"summary", "author", "image_url", "share_url", "slug", "episode_type"}
-    if not required.issubset(columns):
-        return False
-    user_columns = {c["name"] for c in inspector.get_columns("users")}
-    user_required = {"username", "email", "password_hash", "role", "rss_token", "oauth_sub"}
-    if not user_required.issubset(user_columns):
-        return False
-    if not sync_conn.dialect.has_table(sync_conn, "favorites"):
-        return False
-    return True
+    existing_tables = set(inspector.get_table_names())
+
+    # Tabelle nuove: create_all salta quelle che esistono già
+    Base.metadata.create_all(sync_conn)
+
+    preparer = sync_conn.dialect.identifier_preparer
+    for table in Base.metadata.sorted_tables:
+        if table.name not in existing_tables:
+            continue  # appena creata, è già completa
+
+        existing_cols = {c["name"] for c in inspector.get_columns(table.name)}
+        for column in table.columns:
+            if column.name in existing_cols:
+                continue
+            col_type = column.type.compile(dialect=sync_conn.dialect)
+            # SQLite non permette di aggiungere colonne NOT NULL senza default
+            # o UNIQUE: la colonna nasce nullable, il vincolo di unicità
+            # arriva con l'indice qui sotto.
+            sync_conn.execute(
+                text(
+                    f"ALTER TABLE {preparer.quote(table.name)} "
+                    f"ADD COLUMN {preparer.quote(column.name)} {col_type}"
+                )
+            )
+            _fill_new_column(sync_conn, table, column)
+            logger.info(f"Aggiunta colonna {table.name}.{column.name}")
+
+            if column.unique and not column.index:
+                sync_conn.execute(
+                    text(
+                        f"CREATE UNIQUE INDEX IF NOT EXISTS "
+                        f"{preparer.quote(f'uq_{table.name}_{column.name}')} "
+                        f"ON {preparer.quote(table.name)} ({preparer.quote(column.name)})"
+                    )
+                )
+
+        for index in table.indexes:
+            index.create(sync_conn, checkfirst=True)
 
 
 async def init_db():
-    """Inizializza il database, ricreando le tabelle se lo schema e' cambiato."""
+    """Inizializza il database e ne aggiorna lo schema senza perdere dati."""
     try:
         async with engine.begin() as conn:
-            schema_ok = await conn.run_sync(_check_schema_current)
-            if not schema_ok:
-                logger.info("Schema non aggiornato, ricreazione tabelle...")
-                await conn.run_sync(Base.metadata.drop_all)
-                await conn.run_sync(Base.metadata.create_all)
-                logger.info("Tabelle ricreate con successo")
-            else:
-                logger.debug("Database esistente, schema aggiornato")
+            await conn.run_sync(_upgrade_schema)
+        logger.info("Database pronto")
     except Exception as e:
         logger.error(f"Errore inizializzazione database: {e}")
         raise

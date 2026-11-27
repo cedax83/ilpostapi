@@ -1,5 +1,7 @@
 import hashlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+
+from cachetools import TTLCache
 
 from fastapi import APIRouter, HTTPException, Request, Depends, Path
 from fastapi.responses import JSONResponse, Response
@@ -11,6 +13,7 @@ from api_client import (
     fetch_episodes,
     fetch_episodes_batch,
     fetch_all_episodes,
+    fetch_recent_episodes,
     fetch_episode_details,
     check_updates_from_bff,
     clear_all_caches,
@@ -221,6 +224,7 @@ async def clear_cache(_user=Depends(require_auth)):
     """Pulisce tutte le cache."""
     clear_all_caches()
     clear_token_cache()
+    invalidate_rss_cache()
     return {"message": "Cache pulita con successo"}
 
 
@@ -236,7 +240,7 @@ async def get_podcast_episodes_json(
 
         if needs_update:
             await api_rate_limiter.wait()
-            response = await fetch_episodes(podcast_id, hits=10000)
+            response = await _fetch_episodes_for_update(podcast_id, episodes)
             podcast_data = response.get("data", [])
 
             if not podcast_data:
@@ -349,6 +353,7 @@ async def refresh_episode(
             episode.description_verified = True
             episode.audio_url = ep_data.get("episode_raw_url", episode.audio_url)
             await db.commit()
+            invalidate_rss_cache(podcast_id)
 
         return {"message": "Episodio aggiornato con successo"}
     except HTTPException:
@@ -394,6 +399,7 @@ async def update_podcast(
 
         await save_episodes(db, podcast, podcast_data)
         await update_podcast_check_time(db, podcast)
+        invalidate_rss_cache(podcast_id)
         episodes, _ = await get_podcast_episodes(db, podcast_id)
 
         episodes.sort(
@@ -520,33 +526,140 @@ def _generate_opml(podcasts: list, token: str, favorites_only: bool, base_url: s
 # --- Feed Endpoints ---
 
 
+RECENT_EPISODES_HITS = 50
+FRESHNESS = timedelta(minutes=15)  # come get_podcast_episodes()
+
+# Feed già generati: chiave (podcast_id, URL richiesto), valore con il
+# timbro last_checked del podcast. Il feed resta valido finché il podcast
+# non viene aggiornato (last_checked cambia) o la voce non viene invalidata.
+_rss_cache = TTLCache(maxsize=64, ttl=24 * 60 * 60)
+
+
+def invalidate_rss_cache(podcast_id: int | None = None) -> None:
+    """Toglie dalla cache i feed di un podcast (o tutti)."""
+    if podcast_id is None:
+        _rss_cache.clear()
+        return
+    for key in [k for k in _rss_cache.keys() if k[0] == podcast_id]:
+        _rss_cache.pop(key, None)
+
+
+def _fresh_stamp(podcast) -> str | None:
+    """Timbro del podcast se è stato aggiornato da meno di FRESHNESS."""
+    last_checked = getattr(podcast, "last_checked", None)
+    if not isinstance(last_checked, datetime):
+        return None
+    if last_checked.tzinfo is None:
+        last_checked = last_checked.replace(tzinfo=timezone.utc)
+    if datetime.now(timezone.utc) - last_checked > FRESHNESS:
+        return None
+    return last_checked.isoformat()
+
+
+async def _fetch_episodes_for_update(podcast_id: int, known_episodes) -> dict:
+    """Scarica da Il Post solo quello che serve per aggiornare un podcast.
+
+    - Podcast nuovo (nessun episodio in archivio): elenco completo.
+    - Podcast già in archivio: solo gli ultimi RECENT_EPISODES_HITS episodi.
+      Se sono tutti nuovi potrebbe esserci un buco (podcast non aggiornato
+      da molto): in quel caso si torna all'elenco completo.
+    """
+    if not known_episodes:
+        return await fetch_all_episodes(podcast_id)
+
+    recent = await fetch_recent_episodes(podcast_id, hits=RECENT_EPISODES_HITS)
+    data = (recent or {}).get("data") or []
+    known_ids = {str(ep.ilpost_id) for ep in known_episodes}
+    new = [ep for ep in data if str(ep.get("id")) not in known_ids]
+
+    if data and len(new) == len(data) and len(data) >= RECENT_EPISODES_HITS:
+        logger.info(
+            f"Podcast {podcast_id}: {len(new)} episodi nuovi su {len(data)}, "
+            "possibile buco, scarico l'elenco completo"
+        )
+        clear_episodes_cache(podcast_id)
+        return await fetch_all_episodes(podcast_id)
+
+    logger.info(
+        f"Aggiornamento incrementale podcast {podcast_id}: "
+        f"{len(new)} nuovi su {len(data)} recenti"
+    )
+    return {"data": data}
+
+
+def _rss_response(request: Request, cached: dict) -> Response:
+    """Risposta HTTP per un feed già generato, con GET condizionale."""
+    etag = cached["etag"]
+    last_modified = cached["last_modified"]
+
+    if request.headers.get("if-none-match", "") == etag:
+        return Response(status_code=304, headers={"ETag": etag})
+
+    if last_modified and request.headers.get("if-modified-since", "") == last_modified:
+        return Response(
+            status_code=304,
+            headers={"ETag": etag, "Last-Modified": last_modified},
+        )
+
+    headers = {"ETag": etag, "Cache-Control": "public, max-age=300"}
+    if last_modified:
+        headers["Last-Modified"] = last_modified
+    return Response(
+        content=cached["feed"],
+        media_type="application/rss+xml",
+        headers=headers,
+    )
+
+
 async def _generate_rss(podcast_id: int, request: Request, db: AsyncSession):
     try:
+        self_url = str(request.url)
+        cache_key = (podcast_id, self_url)
+
+        # Percorso veloce: podcast aggiornato di recente e feed già pronto.
+        # Non carica gli episodi dal DB e non rigenera l'XML (anche per il 304).
+        known_podcast = await get_podcast_by_ilpost_id(db, str(podcast_id))
+        stamp = _fresh_stamp(known_podcast)
+        if stamp:
+            cached = _rss_cache.get(cache_key)
+            if cached and cached["stamp"] == stamp:
+                return _rss_response(request, cached)
+
         episodes, needs_update = await get_podcast_episodes(db, podcast_id)
 
         if needs_update or not episodes:
             # Invalidate api_client cache for this podcast to avoid stale data
             clear_episodes_cache(podcast_id)
             await api_rate_limiter.wait()
-            api_episodes = await fetch_all_episodes(podcast_id)
+            try:
+                api_episodes = await _fetch_episodes_for_update(podcast_id, episodes)
+            except HTTPException as e:
+                if not episodes:
+                    raise
+                # Il Post non risponde: meglio il feed dall'archivio che un errore
+                logger.warning(
+                    f"Aggiornamento podcast {podcast_id} non riuscito ({e.detail}), "
+                    "uso gli episodi in archivio"
+                )
+                api_episodes = {"data": []}
 
-            if not api_episodes.get("data"):
+            if api_episodes.get("data"):
+                db_podcast = await get_or_create_podcast(
+                    db, str(podcast_id), api_episodes["data"][0]
+                )
+                if not db_podcast:
+                    raise HTTPException(
+                        status_code=404,
+                        detail="Impossibile creare o recuperare il podcast",
+                    )
+
+                await save_episodes(db, db_podcast, api_episodes["data"])
+                await update_podcast_check_time(db, db_podcast)
+                episodes, _ = await get_podcast_episodes(db, podcast_id)
+            elif not episodes:
                 raise HTTPException(
                     status_code=404, detail="Podcast non trovato"
                 )
-
-            db_podcast = await get_or_create_podcast(
-                db, str(podcast_id), api_episodes["data"][0]
-            )
-            if not db_podcast:
-                raise HTTPException(
-                    status_code=404,
-                    detail="Impossibile creare o recuperare il podcast",
-                )
-
-            await save_episodes(db, db_podcast, api_episodes["data"])
-            await update_podcast_check_time(db, db_podcast)
-            episodes, _ = await get_podcast_episodes(db, podcast_id)
 
         # Sort episodes by publication date (newest first) for the RSS feed
         def _sort_date(ep):
@@ -633,18 +746,12 @@ async def _generate_rss(podcast_id: int, request: Request, db: AsyncSession):
         }
 
         request_base_url = str(request.base_url).rstrip("/")
-        self_url = str(request.url)
         rss_feed = rss_generator.generate_feed(
             podcast_data, episodes_data, request_base_url, self_url=self_url
         )
 
         # Calcola ETag dal contenuto del feed
         etag = '"' + hashlib.md5(rss_feed.encode()).hexdigest() + '"'
-
-        # Controlla If-None-Match dal client
-        if_none_match = request.headers.get("if-none-match", "")
-        if if_none_match == etag:
-            return Response(status_code=304, headers={"ETag": etag})
 
         # Determina Last-Modified dall'episodio più recente
         last_modified = None
@@ -662,28 +769,16 @@ async def _generate_rss(podcast_id: int, request: Request, db: AsyncSession):
             if latest:
                 last_modified = latest.strftime("%a, %d %b %Y %H:%M:%S GMT")
 
-        # Controlla If-Modified-Since dal client
-        if last_modified:
-            if_modified_since = request.headers.get("if-modified-since", "")
-            if if_modified_since == last_modified:
-                return Response(
-                    status_code=304,
-                    headers={"ETag": etag, "Last-Modified": last_modified},
-                )
-
-        # Risposta completa con header di caching
-        headers = {
-            "ETag": etag,
-            "Cache-Control": "public, max-age=300",
+        cached = {
+            "feed": rss_feed,
+            "etag": etag,
+            "last_modified": last_modified,
+            "stamp": _fresh_stamp(db_podcast),
         }
-        if last_modified:
-            headers["Last-Modified"] = last_modified
+        if cached["stamp"]:
+            _rss_cache[cache_key] = cached
 
-        return Response(
-            content=rss_feed,
-            media_type="application/rss+xml",
-            headers=headers,
-        )
+        return _rss_response(request, cached)
     except HTTPException:
         raise
     except Exception as e:

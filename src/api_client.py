@@ -99,6 +99,16 @@ async def fetch_episodes(podcast_id: int, page: int = 1, hits: int = 1) -> Dict:
     )
 
 
+async def fetch_recent_episodes(podcast_id: int, hits: int = 50) -> Dict:
+    """Recupera solo gli episodi più recenti di un podcast (prima pagina).
+
+    Usata per gli aggiornamenti incrementali: per un podcast già in archivio
+    la prima pagina basta a trovare gli episodi nuovi, senza riscaricare
+    l'elenco completo (migliaia di episodi per i podcast quotidiani).
+    """
+    return await fetch_episodes(podcast_id, page=1, hits=hits)
+
+
 async def fetch_episodes_batch(episode_ids: list[int]) -> Dict:
     """Recupera un gruppo di episodi in una singola chiamata."""
     if not episode_ids:
