@@ -8,12 +8,36 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .models import User
 
 
+# Regole per la scelta della password. Il minimo di 6 caratteri è una scelta
+# voluta (servizio raggiungibile solo da rete locale e VPN). Il massimo viene
+# da bcrypt: oltre 72 byte (in UTF-8 le lettere accentate valgono 2 byte)
+# bcrypt 5 solleva un errore invece di troncare.
+PASSWORD_MIN_LENGTH = 6
+PASSWORD_MAX_BYTES = 72
+
+
+def password_error(password: str) -> Optional[str]:
+    """Messaggio d'errore se la password non rispetta le regole, altrimenti None."""
+    if len(password) < PASSWORD_MIN_LENGTH:
+        return f"La password deve essere di almeno {PASSWORD_MIN_LENGTH} caratteri"
+    if len(password.encode()) > PASSWORD_MAX_BYTES:
+        return (
+            f"La password non può superare {PASSWORD_MAX_BYTES} byte "
+            "(circa 72 caratteri, meno con lettere accentate o simboli)"
+        )
+    return None
+
+
 def _hash_password(password: str) -> str:
     return _bcrypt.hashpw(password.encode(), _bcrypt.gensalt()).decode()
 
 
 def verify_password(plain_password: str, password_hash: str) -> bool:
-    return _bcrypt.checkpw(plain_password.encode(), password_hash.encode())
+    encoded = plain_password.encode()
+    if len(encoded) > PASSWORD_MAX_BYTES:
+        # Nessuna password salvata può essere così lunga: credenziali errate
+        return False
+    return _bcrypt.checkpw(encoded, password_hash.encode())
 
 
 async def get_user_count(db: AsyncSession) -> int:

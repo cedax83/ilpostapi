@@ -18,7 +18,7 @@ from database import get_db
 from database.user_operations import (
     get_user_count, get_user_by_username, get_user_by_email,
     get_user_by_oauth_sub, create_user, update_user_password,
-    verify_password, update_user_oauth_sub,
+    verify_password, update_user_oauth_sub, password_error,
 )
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -70,9 +70,10 @@ async def setup_create_admin(
             "error": "Le password non corrispondono",
         })
 
-    if len(password) < 8:
+    error = password_error(password)
+    if error:
         return templates.TemplateResponse(request, "auth/setup.html", {
-            "error": "La password deve essere di almeno 8 caratteri",
+            "error": error,
         })
 
     user = await create_user(db, username=username, email=email, password=password, role="admin")
@@ -261,9 +262,10 @@ async def change_password_submit(
             "smtp_enabled": SMTP_ENABLED,
         })
 
-    if len(new_password) < 8:
+    error = password_error(new_password)
+    if error:
         return templates.TemplateResponse(request, "auth/change_password.html", { "user": user,
-            "error": "La nuova password deve essere di almeno 8 caratteri", "success": None,
+            "error": error, "success": None,
             "smtp_enabled": SMTP_ENABLED,
         })
 
@@ -359,9 +361,10 @@ async def reset_password_submit(
             "error": "Le password non corrispondono", "valid": True,
         })
 
-    if len(new_password) < 8:
+    error = password_error(new_password)
+    if error:
         return templates.TemplateResponse(request, "auth/reset_password.html", { "token": token,
-            "error": "La password deve essere di almeno 8 caratteri", "valid": True,
+            "error": error, "valid": True,
         })
 
     user = await get_user_by_email(db, email)

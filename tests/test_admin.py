@@ -89,7 +89,7 @@ class TestAdminCreateUser:
             },
         )
         assert resp.status_code == 200
-        assert "almeno 8" in resp.text
+        assert "almeno 6" in resp.text
 
     async def test_create_user_invalid_role_defaults_to_user(self, client: AsyncClient):
         await create_admin_via_setup(client)

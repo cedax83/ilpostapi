@@ -51,7 +51,7 @@ class TestSetupFlow:
             follow_redirects=False,
         )
         assert resp.status_code == 200
-        assert "almeno 8" in resp.text
+        assert "almeno 6" in resp.text
 
     async def test_setup_creates_admin_and_redirects(self, client: AsyncClient):
         resp = await create_admin_via_setup(client)

@@ -75,4 +75,4 @@ class TestChangePassword:
             },
         )
         assert resp.status_code == 200
-        assert "almeno 8" in resp.text
+        assert "almeno 6" in resp.text

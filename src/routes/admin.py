@@ -9,6 +9,7 @@ from database import get_db
 from database.user_operations import (
     get_all_users, create_user, delete_user, get_user_by_id,
     get_user_by_username, get_user_by_email, update_user_role,
+    password_error,
 )
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -70,9 +71,9 @@ async def create_user_route(
         return await _render_users(request, admin, db,
                                    success=f"Utente \"{username}\" creato. Invito inviato a {email}")
 
-    if len(password) < 8:
-        return await _render_users(request, admin, db,
-                                   error="La password deve essere di almeno 8 caratteri")
+    error = password_error(password)
+    if error:
+        return await _render_users(request, admin, db, error=error)
 
     await create_user(db, username=username, email=email, password=password, role=role)
     return RedirectResponse("/admin/users", status_code=302)
