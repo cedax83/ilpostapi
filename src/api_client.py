@@ -7,7 +7,7 @@ from cachetools import TTLCache
 from fastapi import HTTPException
 
 from auth import get_auth_headers
-from config import PODCAST_API_BASE_URL, BFF_HP_URL, CACHE_TTL
+from config import PODCAST_API_BASE_URL, BFF_HP_URL, CACHE_TTL, HOME_CHECK_TTL
 from utils.logging import get_logger
 from utils.rate_limiter import api_rate_limiter
 
@@ -233,6 +233,72 @@ async def check_updates_from_bff() -> Dict:
     except Exception as e:
         logger.error(f"Errore nel controllo aggiornamenti BFF: {e}")
         return {}
+
+
+# Ultima puntata di ogni podcast letta dalla home: una sola chiamata per
+# HOME_CHECK_TTL secondi, condivisa da tutti i feed. Si tiene in memoria anche
+# l'esito negativo (None), per non ripetere la chiamata se la home non risponde.
+_latest_episodes_cache = TTLCache(maxsize=1, ttl=HOME_CHECK_TTL)
+_latest_episodes_lock = asyncio.Lock()
+
+
+def _parse_bff_latest(data: Dict) -> Dict[int, Dict]:
+    """Per ogni podcast della home, l'episodio con la data più recente."""
+    latest: Dict[int, Dict] = {}
+    for component in data.get("data") or []:
+        if not isinstance(component, dict):
+            continue
+        for episode in component.get("data") or []:
+            if not isinstance(episode, dict):
+                continue
+            parent = episode.get("parent")
+            if not isinstance(parent, dict) or "id" not in parent or "id" not in episode:
+                continue
+            raw_date = episode.get("date")
+            try:
+                date = datetime.fromisoformat(raw_date) if raw_date else None
+            except (TypeError, ValueError):
+                date = None
+            if date is not None and date.tzinfo is None:
+                date = date.replace(tzinfo=timezone.utc)
+            podcast_id = int(parent["id"])
+            current = latest.get(podcast_id)
+            if current is None or (
+                date is not None and (current["date"] is None or date > current["date"])
+            ):
+                latest[podcast_id] = {"episode_id": str(episode["id"]), "date": date}
+    return latest
+
+
+async def get_latest_episodes() -> Optional[Dict[int, Dict]]:
+    """Ultima puntata di ogni podcast secondo la home podcast di Il Post.
+
+    Restituisce {id podcast: {"episode_id": str, "date": datetime}}, oppure
+    None se la home non risponde o non è leggibile.
+    """
+    async with _latest_episodes_lock:
+        if "latest" in _latest_episodes_cache:
+            return _latest_episodes_cache["latest"]
+
+        latest: Optional[Dict[int, Dict]] = None
+        try:
+            await api_rate_limiter.wait()
+            client = await get_async_client()
+            response = await client.get(BFF_HP_URL, headers=get_auth_headers())
+            response.raise_for_status()
+            latest = _parse_bff_latest(response.json()) or None
+            if latest is None:
+                logger.warning("Home podcast senza episodi, controllo a tempo")
+        except Exception as e:
+            logger.warning(f"Home podcast non disponibile ({e}), controllo a tempo")
+
+        _latest_episodes_cache["latest"] = latest
+        return latest
+
+
+def clear_latest_episodes_cache():
+    """Dimentica l'ultima lettura della home."""
+    _latest_episodes_cache.clear()
 
 
 def get_episode_info_cache():

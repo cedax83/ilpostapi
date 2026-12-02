@@ -71,7 +71,10 @@ async def update_podcast_check_time(db: AsyncSession, podcast: Podcast) -> None:
 
 
 async def get_podcast_episodes(
-    db: AsyncSession, podcast_id: int, needs_update: bool = False
+    db: AsyncSession,
+    podcast_id: int,
+    needs_update: bool = False,
+    max_age: timedelta = timedelta(minutes=15),
 ) -> Tuple[List[Episode], bool]:
     """
     Recupera gli episodi di un podcast dal database.
@@ -107,11 +110,11 @@ async def get_podcast_episodes(
     if not podcast:
         return [], True
 
-    # Check if last update is older than 15 minutes or if an update is explicitly requested
+    # Aggiornamento se richiesto o se l'ultimo controllo è più vecchio di max_age
     last_checked = podcast.last_checked
     if last_checked and last_checked.tzinfo is None:
         last_checked = last_checked.replace(tzinfo=timezone.utc)
-    if needs_update or not last_checked or (datetime.now(timezone.utc) - last_checked) > timedelta(minutes=15):
+    if needs_update or not last_checked or (datetime.now(timezone.utc) - last_checked) > max_age:
         return podcast.episodes, True
 
     logger.info(

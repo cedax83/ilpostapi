@@ -16,6 +16,7 @@ from api_client import (
     fetch_recent_episodes,
     fetch_episode_details,
     check_updates_from_bff,
+    get_latest_episodes,
     clear_all_caches,
     clear_episodes_cache,
 )
@@ -527,7 +528,16 @@ def _generate_opml(podcasts: list, token: str, favorites_only: bool, base_url: s
 
 
 RECENT_EPISODES_HITS = 50
-FRESHNESS = timedelta(minutes=15)  # come get_podcast_episodes()
+# Dopo quanto un podcast si riscarica da Il Post comunque:
+# - FRESHNESS se la home podcast non risponde (unico controllo, come prima);
+# - FRESHNESS_WITH_HOME se la home risponde: le puntate nuove le segnala lei,
+#   il controllo a tempo serve solo per titoli e descrizioni corretti.
+FRESHNESS = timedelta(minutes=15)
+FRESHNESS_WITH_HOME = timedelta(minutes=60)
+# Intervallo minimo tra due aggiornamenti chiesti dalla home dello stesso
+# podcast: evita una chiamata a ogni richiesta se la puntata indicata dalla
+# home non compare tra gli episodi recenti.
+HOME_MIN_INTERVAL = timedelta(minutes=1)
 
 # Feed già generati: chiave (podcast_id, URL richiesto), valore con il
 # timbro last_checked del podcast. Il feed resta valido finché il podcast
@@ -544,16 +554,57 @@ def invalidate_rss_cache(podcast_id: int | None = None) -> None:
         _rss_cache.pop(key, None)
 
 
-def _fresh_stamp(podcast) -> str | None:
-    """Timbro del podcast se è stato aggiornato da meno di FRESHNESS."""
+def _last_checked_utc(podcast) -> datetime | None:
     last_checked = getattr(podcast, "last_checked", None)
     if not isinstance(last_checked, datetime):
         return None
     if last_checked.tzinfo is None:
         last_checked = last_checked.replace(tzinfo=timezone.utc)
-    if datetime.now(timezone.utc) - last_checked > FRESHNESS:
+    return last_checked
+
+
+def _fresh_stamp(podcast, max_age: timedelta = FRESHNESS) -> str | None:
+    """Timbro del podcast se è stato aggiornato da meno di max_age."""
+    last_checked = _last_checked_utc(podcast)
+    if last_checked is None:
+        return None
+    if datetime.now(timezone.utc) - last_checked > max_age:
         return None
     return last_checked.isoformat()
+
+
+async def _home_check(podcast_id: int, podcast, db: AsyncSession) -> tuple[timedelta, bool]:
+    """Usa la home podcast di Il Post per decidere se aggiornare il podcast.
+
+    Restituisce (max_age, force):
+    - home non disponibile o podcast assente dalla home: (FRESHNESS, False),
+      cioè il controllo a tempo di prima;
+    - home disponibile: (FRESHNESS_WITH_HOME, force), con force True se la
+      home mostra una puntata che non è in archivio.
+    """
+    if podcast is None:
+        return FRESHNESS, False
+
+    latest = await get_latest_episodes()
+    entry = (latest or {}).get(int(podcast_id))
+    if not entry:
+        return FRESHNESS, False
+
+    result = await db.execute(
+        select(Episode.id).where(Episode.ilpost_id == entry["episode_id"]).limit(1)
+    )
+    if result.scalar_one_or_none() is not None:
+        return FRESHNESS_WITH_HOME, False
+
+    last_checked = _last_checked_utc(podcast)
+    if last_checked and datetime.now(timezone.utc) - last_checked < HOME_MIN_INTERVAL:
+        return FRESHNESS_WITH_HOME, False
+
+    logger.info(
+        f"Podcast {podcast_id}: la home mostra l'episodio {entry['episode_id']}, "
+        "non in archivio, aggiorno"
+    )
+    return FRESHNESS_WITH_HOME, True
 
 
 async def _fetch_episodes_for_update(podcast_id: int, known_episodes) -> dict:
@@ -616,16 +667,22 @@ async def _generate_rss(podcast_id: int, request: Request, db: AsyncSession):
         self_url = str(request.url)
         cache_key = (podcast_id, self_url)
 
-        # Percorso veloce: podcast aggiornato di recente e feed già pronto.
-        # Non carica gli episodi dal DB e non rigenera l'XML (anche per il 304).
+        # La home podcast di Il Post dice se c'è una puntata nuova (force)
+        # e quanto a lungo vale l'ultimo controllo (max_age).
         known_podcast = await get_podcast_by_ilpost_id(db, str(podcast_id))
-        stamp = _fresh_stamp(known_podcast)
-        if stamp:
+        max_age, force = await _home_check(podcast_id, known_podcast, db)
+
+        # Percorso veloce: niente puntate nuove e feed già pronto.
+        # Non carica gli episodi dal DB e non rigenera l'XML (anche per il 304).
+        stamp = _fresh_stamp(known_podcast, max_age)
+        if stamp and not force:
             cached = _rss_cache.get(cache_key)
             if cached and cached["stamp"] == stamp:
                 return _rss_response(request, cached)
 
-        episodes, needs_update = await get_podcast_episodes(db, podcast_id)
+        episodes, needs_update = await get_podcast_episodes(
+            db, podcast_id, needs_update=force, max_age=max_age
+        )
 
         if needs_update or not episodes:
             # Invalidate api_client cache for this podcast to avoid stale data
@@ -773,7 +830,7 @@ async def _generate_rss(podcast_id: int, request: Request, db: AsyncSession):
             "feed": rss_feed,
             "etag": etag,
             "last_modified": last_modified,
-            "stamp": _fresh_stamp(db_podcast),
+            "stamp": _fresh_stamp(db_podcast, max_age),
         }
         if cached["stamp"]:
             _rss_cache[cache_key] = cached

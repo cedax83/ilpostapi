@@ -86,6 +86,16 @@ async def regular_user(db_session: AsyncSession):
     return user
 
 
+@pytest.fixture(autouse=True)
+def home_unavailable(monkeypatch):
+    """Nei test la home podcast di Il Post non risponde (niente rete):
+    i feed usano il controllo a tempo. I test della home la sostituiscono."""
+    from unittest.mock import AsyncMock
+    mock = AsyncMock(return_value=None)
+    monkeypatch.setattr("routes.api.get_latest_episodes", mock)
+    return mock
+
+
 @pytest_asyncio.fixture(loop_scope="session")
 async def client(setup_db) -> AsyncGenerator[AsyncClient, None]:
     """Provide an async HTTP test client with a fresh DB for each test."""

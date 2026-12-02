@@ -23,6 +23,8 @@ API_KEY = "testapikey"
 
 TOKEN_CACHE_TTL = 2 * 60 * 60  # 2 hours
 CACHE_TTL = 15 * 60  # 15 minutes
+# Lettura della home podcast (ultima puntata di ogni podcast) condivisa dai feed
+HOME_CHECK_TTL = 60  # secondi
 
 BASE_URL = os.getenv("BASE_URL", "http://localhost:5000")
 
